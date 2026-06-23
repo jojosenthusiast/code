@@ -103,6 +103,9 @@ export const SCOUT_LINK_SERVICE = Symbol.for(
 export const NEW_TASK_LINK_SERVICE = Symbol.for(
   "posthog.host.main.new-task-link.service",
 );
+export const APPROVAL_LINK_SERVICE = Symbol.for(
+  "posthog.host.main.approval-link.service",
+);
 export const WATCHER_REGISTRY_SERVICE = Symbol.for(
   "posthog.host.main.watcher-registry.service",
 );
@@ -114,6 +117,9 @@ export const WORKSPACE_SERVICE = Symbol.for(
 );
 export const WORKSPACE_SERVER_SERVICE = Symbol.for(
   "posthog.host.main.workspace-server.service",
+);
+export const DISCORD_PRESENCE_SERVICE = Symbol.for(
+  "posthog.host.main.discord-presence.service",
 );
 
 export const MAIN_TOKENS = Object.freeze({
@@ -139,6 +145,7 @@ export const MAIN_TOKENS = Object.freeze({
   AppLifecycleService: APP_LIFECYCLE_SERVICE,
   CloudTaskService: CLOUD_TASK_SERVICE,
   ContextMenuService: CONTEXT_MENU_SERVICE,
+  DiscordPresenceService: DISCORD_PRESENCE_SERVICE,
 
   ExternalAppsService: EXTERNAL_APPS_SERVICE,
   LlmGatewayService: LLM_GATEWAY_SERVICE,
@@ -155,6 +162,7 @@ export const MAIN_TOKENS = Object.freeze({
   InboxLinkService: INBOX_LINK_SERVICE,
   ScoutLinkService: SCOUT_LINK_SERVICE,
   NewTaskLinkService: NEW_TASK_LINK_SERVICE,
+  ApprovalLinkService: APPROVAL_LINK_SERVICE,
   WatcherRegistryService: WATCHER_REGISTRY_SERVICE,
   ProvisioningService: PROVISIONING_SERVICE,
   WorkspaceService: WORKSPACE_SERVICE,
