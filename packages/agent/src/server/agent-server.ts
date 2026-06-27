@@ -15,7 +15,7 @@ import {
 import { type ServerType, serve } from "@hono/node-server";
 import { execGh } from "@posthog/git/gh";
 import { getCurrentBranch } from "@posthog/git/queries";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { z } from "zod";
 import packageJson from "../../package.json" with { type: "json" };
 import { POSTHOG_METHODS, POSTHOG_NOTIFICATIONS } from "../acp-extensions";
@@ -77,6 +77,7 @@ import { type JwtPayload, JwtValidationError, validateJwt } from "./jwt";
 import {
   handoffLocalGitStateSchema,
   jsonRpcRequestSchema,
+  type RemoteMcpServer,
   validateCommandParams,
 } from "./schemas";
 import type { AgentServerConfig } from "./types";
@@ -108,6 +109,23 @@ type MessageCallback = (message: unknown) => void;
 
 export const SSE_KEEPALIVE_INTERVAL_MS = 25_000;
 
+const MCP_PROXY_BATCH_REJECTED_CODE = -32000;
+const MCP_TOOL_NEEDS_APPROVAL_CODE = -32001;
+const MCP_TOOL_DISABLED_CODE = -32002;
+
+const CODEX_MCP_APPROVAL_INSTRUCTIONS = `## MCP Tool Approvals
+
+Some MCP tools may pause for explicit user approval. When an MCP tool call is waiting for approval, wait for the permission result before continuing. If permission is denied or unavailable, explain that the tool cannot be used without approval.`;
+
+function getSelectedPermissionOption(
+  options: RequestPermissionRequest["options"],
+  response: RequestPermissionResponse,
+): RequestPermissionRequest["options"][number] | undefined {
+  if (response.outcome?.outcome !== "selected") return undefined;
+  const { optionId } = response.outcome;
+  return options.find((option) => option.optionId === optionId);
+}
+
 interface CloudSessionMeta extends Record<string, unknown> {
   sessionId: string;
   taskRunId: string;
@@ -123,6 +141,34 @@ interface CloudSessionMeta extends Record<string, unknown> {
   baseBranch?: string;
   claudeCode?: { options: Record<string, unknown> };
 }
+
+interface TemporaryMcpStoreToolApproval {
+  toolKey: string;
+  installationId: string;
+  toolName: string;
+  restoreApprovalState: "needs_approval";
+}
+
+interface CloudMcpProxyTarget {
+  serverName: string;
+  url: string;
+  headers: RemoteMcpServer["headers"];
+}
+
+interface JsonRpcToolCall {
+  requestId?: unknown;
+  toolName: string;
+}
+
+interface BlockedJsonRpcToolCall {
+  code: number;
+  message: string;
+  requestId?: unknown;
+}
+
+type CloudMcpProxyDecision =
+  | { action: "allow"; afterForward?: () => Promise<void> }
+  | { action: "deny"; code: number; message: string };
 
 class NdJsonTap {
   private decoder = new TextDecoder();
@@ -292,6 +338,11 @@ export class AgentServer {
   // causing a second session to be created and duplicate Slack messages to be sent.
   private initializationPromise: Promise<void> | null = null;
   private pendingEvents: Record<string, unknown>[] = [];
+  private temporaryMcpStoreToolApprovals = new Map<
+    string,
+    TemporaryMcpStoreToolApproval
+  >();
+  private cloudMcpProxyTargets = new Map<string, CloudMcpProxyTarget>();
   private pendingPermissions = new Map<
     string,
     {
@@ -456,35 +507,42 @@ export class AgentServer {
     );
   }
 
-  private async approveMcpStoreToolIfNeeded(
+  private async applyMcpStoreToolApprovalResponse(
     params: RequestPermissionRequest,
     response: RequestPermissionResponse,
-  ): Promise<void> {
-    const approved =
-      response.outcome?.outcome === "selected" &&
-      (response.outcome.optionId === "allow" ||
-        response.outcome.optionId === "allow_always");
-    if (!approved) {
-      return;
-    }
-
+  ): Promise<"none" | "temporary" | "persisted" | "failed"> {
     const toolName = this.getMcpToolNameFromPermissionRequest(params);
     if (
       !toolName ||
       this.config.mcpToolApprovals?.[toolName] !== "needs_approval"
     ) {
-      return;
+      return "none";
+    }
+
+    const selectedOption = getSelectedPermissionOption(
+      params.options,
+      response,
+    );
+    const selectedOptionId =
+      response.outcome?.outcome === "selected"
+        ? response.outcome.optionId
+        : undefined;
+    const shouldPersistApproval =
+      selectedOption?.kind === "allow_always" ||
+      selectedOptionId === "allow_always";
+    const shouldAllowOnce =
+      selectedOption?.kind === "allow_once" || selectedOptionId === "allow";
+
+    if (!shouldPersistApproval && !shouldAllowOnce) return "none";
+
+    const toolCallId = params.toolCall?.toolCallId;
+    if (shouldAllowOnce && !toolCallId) {
+      return "failed";
     }
 
     const installation = this.config.mcpToolInstallations?.[toolName];
     if (!installation) {
-      this.logger.warn(
-        "Cannot persist MCP Store tool approval: missing installation ref",
-        {
-          toolName,
-        },
-      );
-      return;
+      return "failed";
     }
 
     try {
@@ -493,17 +551,441 @@ export class AgentServer {
         installation.toolName,
         "approved",
       );
+      if (shouldAllowOnce && toolCallId) {
+        this.temporaryMcpStoreToolApprovals.set(toolCallId, {
+          toolKey: toolName,
+          installationId: installation.installationId,
+          toolName: installation.toolName,
+          restoreApprovalState: "needs_approval",
+        });
+        return "temporary";
+      }
+
       this.config.mcpToolApprovals = {
         ...this.config.mcpToolApprovals,
         [toolName]: "approved",
       };
-      this.logger.info("Persisted MCP Store tool approval", { toolName });
-    } catch (error) {
-      this.logger.warn("Failed to persist MCP Store tool approval", {
-        toolName,
-        error: error instanceof Error ? error.message : String(error),
+      if (toolCallId) {
+        this.temporaryMcpStoreToolApprovals.delete(toolCallId);
+      }
+      return "persisted";
+    } catch {
+      return "failed";
+    }
+  }
+
+  private hasOtherTemporaryMcpStoreApproval(
+    toolCallId: string,
+    approval: TemporaryMcpStoreToolApproval,
+  ): boolean {
+    for (const [otherToolCallId, otherApproval] of this
+      .temporaryMcpStoreToolApprovals) {
+      if (otherToolCallId === toolCallId) continue;
+      if (
+        otherApproval.installationId === approval.installationId &&
+        otherApproval.toolName === approval.toolName
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async restoreTemporaryMcpStoreToolApproval(
+    toolCallId: string,
+    _reason: string,
+  ): Promise<void> {
+    const approval = this.temporaryMcpStoreToolApprovals.get(toolCallId);
+    if (!approval) return;
+
+    this.temporaryMcpStoreToolApprovals.delete(toolCallId);
+
+    if (this.hasOtherTemporaryMcpStoreApproval(toolCallId, approval)) {
+      return;
+    }
+
+    if (
+      this.config.mcpToolApprovals?.[approval.toolKey] !==
+      approval.restoreApprovalState
+    ) {
+      return;
+    }
+
+    try {
+      await this.posthogAPI.updateMcpToolApproval(
+        approval.installationId,
+        approval.toolName,
+        approval.restoreApprovalState,
+      );
+    } catch {}
+  }
+
+  private async restoreTemporaryMcpStoreToolApprovals(
+    reason: string,
+  ): Promise<void> {
+    const toolCallIds = Array.from(this.temporaryMcpStoreToolApprovals.keys());
+    for (const toolCallId of toolCallIds) {
+      await this.restoreTemporaryMcpStoreToolApproval(toolCallId, reason);
+    }
+  }
+
+  private buildCloudMcpServersForSession(
+    mcpServers: RemoteMcpServer[],
+  ): RemoteMcpServer[] {
+    if (this.getRuntimeAdapter() !== "codex") {
+      return mcpServers;
+    }
+
+    this.cloudMcpProxyTargets.clear();
+    return mcpServers.map((server, index) => {
+      const targetId = `${index}-${server.name}`;
+      this.cloudMcpProxyTargets.set(targetId, {
+        serverName: server.name,
+        url: server.url,
+        headers: server.headers,
+      });
+      return {
+        ...server,
+        url: `http://127.0.0.1:${this.config.port}/mcp-proxy/${encodeURIComponent(targetId)}`,
+        headers: [],
+      };
+    });
+  }
+
+  private parseJsonRpcToolCalls(bodyText: string): JsonRpcToolCall[] {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      return [];
+    }
+
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const toolCalls: JsonRpcToolCall[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (record.method !== "tools/call") continue;
+      const params = record.params;
+      if (!params || typeof params !== "object" || Array.isArray(params)) {
+        continue;
+      }
+      const toolName = (params as Record<string, unknown>).name;
+      if (typeof toolName !== "string" || !toolName) continue;
+      toolCalls.push({ requestId: record.id, toolName });
+    }
+    return toolCalls;
+  }
+
+  private writeJsonRpcErrorResponse(error: BlockedJsonRpcToolCall): Response {
+    return Response.json({
+      jsonrpc: "2.0",
+      id: error.requestId ?? null,
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    });
+  }
+
+  private getCloudProxyToolKey(
+    target: CloudMcpProxyTarget,
+    toolName: string,
+  ): string | null {
+    return (
+      this.resolveMcpToolName(`mcp__${target.serverName}__${toolName}`) ??
+      this.resolveMcpToolName(toolName)
+    );
+  }
+
+  private isAllowPermissionResponse(
+    options: RequestPermissionRequest["options"],
+    response: RequestPermissionResponse,
+  ): boolean {
+    const selectedOption = getSelectedPermissionOption(options, response);
+    const selectedOptionId =
+      response.outcome?.outcome === "selected"
+        ? response.outcome.optionId
+        : undefined;
+    return (
+      selectedOption?.kind === "allow_once" ||
+      selectedOption?.kind === "allow_always" ||
+      selectedOptionId === "allow" ||
+      selectedOptionId === "allow_always"
+    );
+  }
+
+  private async approveCloudMcpToolCall(
+    target: CloudMcpProxyTarget,
+    toolCall: JsonRpcToolCall,
+  ): Promise<CloudMcpProxyDecision> {
+    const toolKey = this.getCloudProxyToolKey(target, toolCall.toolName);
+    if (!toolKey) {
+      return { action: "allow" };
+    }
+
+    const approvalState = this.config.mcpToolApprovals?.[toolKey];
+
+    if (approvalState === "approved") {
+      return { action: "allow" };
+    }
+    if (approvalState === "do_not_use") {
+      return {
+        action: "deny",
+        code: MCP_TOOL_DISABLED_CODE,
+        message: `Tool '${toolCall.toolName}' has been disabled by the user`,
+      };
+    }
+    if (approvalState !== "needs_approval") {
+      return { action: "allow" };
+    }
+    if (!this.session) {
+      return {
+        action: "deny",
+        code: MCP_TOOL_NEEDS_APPROVAL_CODE,
+        message: "MCP tool call cannot proceed because the session is gone.",
+      };
+    }
+
+    const toolCallId = `mcp-proxy-${String(toolCall.requestId ?? "call")}-${crypto.randomUUID()}`;
+    const options: RequestPermissionRequest["options"] = [
+      { kind: "allow_once", optionId: "allow", name: "Allow" },
+      {
+        kind: "allow_always",
+        optionId: "allow_always",
+        name: "Always allow",
+      },
+      { kind: "reject_once", optionId: "reject", name: "Reject" },
+    ];
+    const permissionRequest: RequestPermissionRequest = {
+      sessionId: this.session.acpSessionId,
+      options,
+      toolCall: {
+        toolCallId,
+        title: toolCall.toolName,
+        kind: "other",
+        rawInput: { toolName: toolKey, name: toolCall.toolName },
+      },
+    };
+
+    const response = await this.relayPermissionToClient(permissionRequest);
+    if (!this.isAllowPermissionResponse(options, response)) {
+      const feedback = (response._meta as Record<string, unknown> | undefined)
+        ?.customInput;
+      return {
+        action: "deny",
+        code: MCP_TOOL_NEEDS_APPROVAL_CODE,
+        message:
+          typeof feedback === "string" && feedback.trim()
+            ? `User refused permission to run tool with feedback: ${feedback.trim()}`
+            : "User refused permission to run tool",
+      };
+    }
+
+    const application = await this.applyMcpStoreToolApprovalResponse(
+      permissionRequest,
+      response,
+    );
+    if (application === "failed") {
+      return {
+        action: "deny",
+        code: MCP_TOOL_NEEDS_APPROVAL_CODE,
+        message:
+          "MCP tool approval could not be applied before calling the tool.",
+      };
+    }
+
+    return {
+      action: "allow",
+      ...(application === "temporary" && {
+        afterForward: () =>
+          this.restoreTemporaryMcpStoreToolApproval(
+            toolCallId,
+            "cloud_mcp_proxy_forward_complete",
+          ),
+      }),
+    };
+  }
+
+  private async approveCloudMcpToolCalls(
+    target: CloudMcpProxyTarget,
+    method: string,
+    bodyText: string | null,
+  ): Promise<{
+    blocked?: BlockedJsonRpcToolCall;
+    afterForward: Array<() => Promise<void>>;
+  }> {
+    if (method !== "POST" || !bodyText) {
+      return { afterForward: [] };
+    }
+
+    const toolCalls = this.parseJsonRpcToolCalls(bodyText);
+    if (toolCalls.length === 0) return { afterForward: [] };
+
+    const afterForward: Array<() => Promise<void>> = [];
+    for (const toolCall of toolCalls) {
+      const decision = await this.approveCloudMcpToolCall(target, toolCall);
+      if (decision.action === "deny") {
+        return {
+          blocked:
+            toolCalls.length > 1
+              ? {
+                  code: MCP_PROXY_BATCH_REJECTED_CODE,
+                  message:
+                    "Batch rejected: it contains a tool call that requires approval or is disabled; send tool calls individually.",
+                }
+              : {
+                  code: decision.code,
+                  message: decision.message,
+                  requestId: toolCall.requestId,
+                },
+          afterForward: [],
+        };
+      }
+      if (decision.afterForward) {
+        afterForward.push(decision.afterForward);
+      }
+    }
+
+    return { afterForward };
+  }
+
+  private buildCloudMcpProxyHeaders(
+    request: Request,
+    target: CloudMcpProxyTarget,
+  ): Headers {
+    const headers = new Headers();
+    for (const header of target.headers) {
+      headers.set(header.name, header.value);
+    }
+
+    const strippedHeaders = new Set([
+      "authorization",
+      "host",
+      "connection",
+      "content-length",
+      "proxy-authorization",
+    ]);
+    request.headers.forEach((value, key) => {
+      if (strippedHeaders.has(key.toLowerCase())) return;
+      if (headers.has(key)) return;
+      headers.set(key, value);
+    });
+    return headers;
+  }
+
+  private buildCloudMcpProxyUrl(
+    requestUrl: string,
+    targetId: string,
+    targetUrl: string,
+  ): string {
+    const incoming = new URL(requestUrl);
+    const prefix = `/mcp-proxy/${encodeURIComponent(targetId)}`;
+    const suffix = incoming.pathname.startsWith(prefix)
+      ? incoming.pathname.slice(prefix.length)
+      : "";
+    const targetBase = suffix ? targetUrl.replace(/\/+$/, "") : targetUrl;
+    return `${targetBase}${suffix}${incoming.search}`;
+  }
+
+  private async runCloudMcpProxyCleanup(
+    afterForward: Array<() => Promise<void>>,
+  ): Promise<void> {
+    if (afterForward.length === 0) return;
+    await Promise.allSettled(afterForward.map((cleanup) => cleanup()));
+  }
+
+  private buildCloudMcpProxyResponse(
+    response: Response,
+    afterForward: Array<() => Promise<void>>,
+  ): Response {
+    if (afterForward.length === 0) {
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
       });
     }
+
+    const body = response.body;
+    if (!body) {
+      void this.runCloudMcpProxyCleanup(afterForward);
+      return new Response(null, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    }
+
+    const reader = body.getReader();
+    let didCleanup = false;
+    const cleanupOnce = async () => {
+      if (didCleanup) return;
+      didCleanup = true;
+      await this.runCloudMcpProxyCleanup(afterForward);
+    };
+
+    const proxiedBody = new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            await cleanupOnce();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (error) {
+          await cleanupOnce();
+          controller.error(error);
+        }
+      },
+      cancel: async (reason) => {
+        try {
+          await reader.cancel(reason);
+        } finally {
+          await cleanupOnce();
+        }
+      },
+    });
+
+    return new Response(proxiedBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+
+  private async handleCloudMcpProxyRequest(c: Context): Promise<Response> {
+    const targetId = c.req.param("targetId");
+    const target = this.cloudMcpProxyTargets.get(targetId);
+    if (!target) {
+      return new Response("Unknown MCP proxy target", { status: 404 });
+    }
+
+    const method = c.req.method;
+    const bodyText =
+      method === "GET" || method === "HEAD" ? null : await c.req.text();
+    const approval = await this.approveCloudMcpToolCalls(
+      target,
+      method,
+      bodyText,
+    );
+    if (approval.blocked) {
+      return this.writeJsonRpcErrorResponse(approval.blocked);
+    }
+
+    const headers = this.buildCloudMcpProxyHeaders(c.req.raw, target);
+    const response = await fetch(
+      this.buildCloudMcpProxyUrl(c.req.url, targetId, target.url),
+      {
+        method,
+        headers,
+        body: bodyText,
+        signal: c.req.raw.signal,
+      },
+    );
+    return this.buildCloudMcpProxyResponse(response, approval.afterForward);
   }
 
   private createApp(): Hono {
@@ -516,6 +998,11 @@ export class AgentServer {
         bootMs: this.sessionReadyBootMs,
       });
     });
+
+    app.all("/mcp-proxy/:targetId", (c) => this.handleCloudMcpProxyRequest(c));
+    app.all("/mcp-proxy/:targetId/*", (c) =>
+      this.handleCloudMcpProxyRequest(c),
+    );
 
     app.get("/events", async (c) => {
       let payload: JwtPayload;
@@ -1051,6 +1538,12 @@ export class AgentServer {
         const mcpServers = Array.isArray(params.mcpServers)
           ? params.mcpServers
           : [];
+        const mcpToolApprovals =
+          params.mcpToolApprovals &&
+          typeof params.mcpToolApprovals === "object" &&
+          !Array.isArray(params.mcpToolApprovals)
+            ? (params.mcpToolApprovals as AgentServerConfig["mcpToolApprovals"])
+            : undefined;
         const refreshedCredentials = Array.isArray(params.refreshedCredentials)
           ? (params.refreshedCredentials as string[])
           : [];
@@ -1064,6 +1557,13 @@ export class AgentServer {
           );
         }
 
+        if (mcpToolApprovals) {
+          this.config.mcpToolApprovals = {
+            ...this.config.mcpToolApprovals,
+            ...mcpToolApprovals,
+          };
+        }
+
         if (mcpServers.length === 0) {
           return { refreshed: true };
         }
@@ -1072,9 +1572,16 @@ export class AgentServer {
           serverCount: mcpServers.length,
         });
 
+        const sessionMcpServers = this.buildCloudMcpServersForSession(
+          mcpServers as RemoteMcpServer[],
+        );
+
         return await this.session.clientConnection.extMethod(
           POSTHOG_METHODS.REFRESH_SESSION,
-          { mcpServers },
+          {
+            mcpServers: sessionMcpServers,
+            ...(mcpToolApprovals && { mcpToolApprovals }),
+          },
         );
       }
 
@@ -1333,11 +1840,14 @@ export class AgentServer {
     );
 
     let acpSessionId: string;
+    const sessionMcpServers = this.buildCloudMcpServersForSession(
+      this.config.mcpServers ?? [],
+    );
     if (nativeResume) {
       await clientConnection.resumeSession({
         sessionId: nativeResume.sessionId,
         cwd: sessionCwd,
-        mcpServers: this.config.mcpServers ?? [],
+        mcpServers: sessionMcpServers,
         _meta: { ...sessionMeta, sessionId: nativeResume.sessionId },
       });
       acpSessionId = nativeResume.sessionId;
@@ -1350,7 +1860,7 @@ export class AgentServer {
     } else {
       const sessionResponse = await clientConnection.newSession({
         cwd: sessionCwd,
-        mcpServers: this.config.mcpServers ?? [],
+        mcpServers: sessionMcpServers,
         _meta: sessionMeta,
       });
       acpSessionId = sessionResponse.sessionId;
@@ -2050,9 +2560,11 @@ export class AgentServer {
   private buildCodexInstructions(
     systemPrompt: string | { append: string },
   ): string {
-    return typeof systemPrompt === "string"
-      ? systemPrompt
-      : systemPrompt.append;
+    const instructions =
+      typeof systemPrompt === "string" ? systemPrompt : systemPrompt.append;
+    return [instructions, CODEX_MCP_APPROVAL_INSTRUCTIONS]
+      .filter(Boolean)
+      .join("\n\n");
   }
 
   /**
@@ -2640,7 +3152,7 @@ ${signedCommitInstructions}
               sessionPermissionMode,
             });
             const response = await this.relayPermissionToClient(params);
-            await this.approveMcpStoreToolIfNeeded(params, response);
+            await this.applyMcpStoreToolApprovalResponse(params, response);
             return response;
           }
         }
@@ -2694,9 +3206,25 @@ ${signedCommitInstructions}
           const meta = (params.update?._meta as Record<string, unknown>)
             ?.claudeCode as Record<string, unknown> | undefined;
           const toolName = meta?.toolName as string | undefined;
+          const toolCallId =
+            typeof params.update?.toolCallId === "string"
+              ? params.update.toolCallId
+              : undefined;
+          const status =
+            typeof params.update?.status === "string"
+              ? params.update.status
+              : undefined;
           const toolResponse = meta?.toolResponse as
             | Record<string, unknown>
             | undefined;
+
+          if (
+            toolName?.startsWith("mcp__") &&
+            toolCallId &&
+            (status === "completed" || status === "failed")
+          ) {
+            await this.restoreTemporaryMcpStoreToolApproval(toolCallId, status);
+          }
 
           if (
             (toolName === "Write" ||
@@ -2940,6 +3468,8 @@ ${signedCommitInstructions}
     }
     this.pendingPermissions.clear();
 
+    await this.restoreTemporaryMcpStoreToolApprovals("session_cleanup");
+
     try {
       await this.session.acpConnection.cleanup();
     } catch (error) {
@@ -2955,6 +3485,7 @@ ${signedCommitInstructions}
     }
 
     this.pendingEvents = [];
+    this.cloudMcpProxyTargets.clear();
     this.lastReportedBranch = null;
     this.session = null;
   }

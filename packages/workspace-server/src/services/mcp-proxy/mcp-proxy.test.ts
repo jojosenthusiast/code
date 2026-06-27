@@ -221,6 +221,108 @@ describe("McpProxyService", () => {
       const [url] = authServiceMock.authenticatedFetch.mock.calls[0];
       expect(url).toBe("https://upstream.example?token=abc&foo=bar");
     });
+
+    it("asks the registered approval handler before forwarding MCP tool calls", async () => {
+      const afterForward = vi.fn().mockResolvedValue(undefined);
+      const toolCallApprovalHandler = vi.fn().mockResolvedValue({
+        action: "allow" as const,
+        afterForward,
+      });
+      authServiceMock.authenticatedFetch.mockResolvedValue(
+        new Response('{"jsonrpc":"2.0","id":"1","result":{}}', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      await service.start();
+      const proxyUrl = service.register("alpha", "https://upstream.example", {
+        toolCallApprovalHandler,
+      });
+
+      const res = await fetch(proxyUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "1",
+          method: "tools/call",
+          params: { name: "query_granola_meetings", arguments: {} },
+        }),
+      });
+
+      expect(await res.text()).toBe('{"jsonrpc":"2.0","id":"1","result":{}}');
+      expect(toolCallApprovalHandler).toHaveBeenCalledWith({
+        targetId: "alpha",
+        toolName: "query_granola_meetings",
+        requestId: "1",
+      });
+      expect(authServiceMock.authenticatedFetch).toHaveBeenCalledTimes(1);
+      expect(afterForward).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns a JSON-RPC error without forwarding when approval is denied", async () => {
+      const toolCallApprovalHandler = vi.fn().mockResolvedValue({
+        action: "deny" as const,
+        code: -32001,
+        message: "User refused permission to run tool",
+      });
+
+      await service.start();
+      const proxyUrl = service.register("alpha", "https://upstream.example", {
+        toolCallApprovalHandler,
+      });
+
+      const res = await fetch(proxyUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "tool-call-1",
+          method: "tools/call",
+          params: { name: "query_granola_meetings", arguments: {} },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        jsonrpc: "2.0",
+        id: "tool-call-1",
+        error: {
+          code: -32001,
+          message: "User refused permission to run tool",
+        },
+      });
+      expect(authServiceMock.authenticatedFetch).not.toHaveBeenCalled();
+    });
+
+    it("does not ask for approval for non-tool-call JSON-RPC requests", async () => {
+      const toolCallApprovalHandler = vi.fn();
+      authServiceMock.authenticatedFetch.mockResolvedValue(
+        new Response('{"jsonrpc":"2.0","id":"1","result":{}}', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      await service.start();
+      const proxyUrl = service.register("alpha", "https://upstream.example", {
+        toolCallApprovalHandler,
+      });
+
+      await fetch(proxyUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "1",
+          method: "tools/list",
+        }),
+      });
+
+      expect(toolCallApprovalHandler).not.toHaveBeenCalled();
+      expect(authServiceMock.authenticatedFetch).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("auth error retry", () => {

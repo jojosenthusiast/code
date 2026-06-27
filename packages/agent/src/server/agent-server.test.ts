@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import jwt from "jsonwebtoken";
+import { HttpResponse, http } from "msw";
 import { type SetupServerApi, setupServer } from "msw/node";
 import {
   afterAll,
@@ -30,6 +31,7 @@ import {
   SSE_KEEPALIVE_INTERVAL_MS,
 } from "./agent-server";
 import { type JwtPayload, SANDBOX_CONNECTION_AUDIENCE } from "./jwt";
+import type { RemoteMcpServer } from "./schemas";
 
 const mockedClaudeSdk = vi.hoisted(() => {
   const createSuccessResult = () => ({
@@ -235,6 +237,24 @@ interface TestableServer {
     permissionMode: PermissionMode;
     runtimeAdapter: "claude" | "codex";
   }): Record<string, unknown>;
+  buildCloudMcpServersForSession(
+    mcpServers: RemoteMcpServer[],
+  ): RemoteMcpServer[];
+  resolvePermission(requestId: string, optionId: string): boolean;
+  app: {
+    request: (url: string, init?: RequestInit) => Promise<Response>;
+  };
+  config: {
+    mcpToolApprovals?: Record<string, "approved" | "needs_approval">;
+    mcpToolInstallations?: Record<
+      string,
+      { installationId: string; toolName: string }
+    >;
+  };
+  posthogAPI: {
+    updateMcpToolApproval: ReturnType<typeof vi.fn>;
+  };
+  session: unknown;
 }
 
 interface NativeResumeTestServer {
@@ -436,6 +456,138 @@ describe("AgentServer HTTP Mode", () => {
         bootMs: expect.any(Number),
       });
     }, 30000);
+  });
+
+  describe("cloud MCP proxy", () => {
+    it("asks for approval before forwarding Codex MCP Store tool calls", async () => {
+      const upstreamRequests: Array<{
+        authorization: string | null;
+        body: unknown;
+      }> = [];
+      mswServer.use(
+        http.post("http://upstream.example/mcp", async ({ request }) => {
+          const body = await request.json();
+          upstreamRequests.push({
+            authorization: request.headers.get("authorization"),
+            body,
+          });
+          return HttpResponse.json({
+            jsonrpc: "2.0",
+            id:
+              body && typeof body === "object" && "id" in body
+                ? (body as { id: unknown }).id
+                : null,
+            result: { ok: true },
+          });
+        }),
+      );
+
+      const mcpServers: RemoteMcpServer[] = [
+        {
+          type: "http",
+          name: "granola",
+          url: "http://upstream.example/mcp",
+          headers: [{ name: "Authorization", value: "Bearer secret" }],
+        },
+      ];
+      const testServer = createServer({
+        repositoryPath: undefined,
+        runtimeAdapter: "codex",
+        mcpServers,
+        mcpToolApprovals: {
+          mcp__granola__query_granola_meetings: "needs_approval",
+        },
+        mcpToolInstallations: {
+          mcp__granola__query_granola_meetings: {
+            installationId: "inst-1",
+            toolName: "query_granola_meetings",
+          },
+        },
+      }) as unknown as TestableServer;
+      const appendRawLine = vi.fn();
+      const approvalSpy = vi.fn(async () => {});
+      testServer.posthogAPI = { updateMcpToolApproval: approvalSpy };
+      testServer.session = {
+        payload: {
+          run_id: "test-run-id",
+          task_id: "test-task-id",
+          team_id: 1,
+          user_id: 1,
+          distinct_id: "test-distinct-id",
+          mode: "interactive",
+        },
+        acpSessionId: "codex-session-id",
+        sseController: null,
+        hasDesktopConnected: false,
+        permissionMode: "auto",
+        logWriter: { appendRawLine, flush: vi.fn(async () => {}) },
+        acpConnection: { cleanup: vi.fn(async () => {}) },
+      };
+
+      const proxiedServers =
+        testServer.buildCloudMcpServersForSession(mcpServers);
+      expect(proxiedServers[0].url).toMatch(
+        /^http:\/\/127\.0\.0\.1:\d+\/mcp-proxy\//,
+      );
+      expect(proxiedServers[0].headers).toEqual([]);
+
+      const rpcBody = {
+        jsonrpc: "2.0",
+        id: "rpc-1",
+        method: "tools/call",
+        params: {
+          name: "query_granola_meetings",
+          arguments: { query: "Jake" },
+        },
+      };
+      const responsePromise = testServer.app.request(proxiedServers[0].url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(rpcBody),
+      });
+
+      await vi.waitFor(() => expect(appendRawLine).toHaveBeenCalled());
+      expect(upstreamRequests).toHaveLength(0);
+
+      const request = appendRawLine.mock.calls
+        .map(([, line]) => JSON.parse(line))
+        .find((n) => n?.method === "_posthog/permission_request");
+      expect(request).toBeTruthy();
+      expect(request.params.toolCall.rawInput).toEqual({
+        toolName: "mcp__granola__query_granola_meetings",
+        name: "query_granola_meetings",
+      });
+
+      expect(
+        testServer.resolvePermission(request.params.requestId, "allow"),
+      ).toBe(true);
+
+      const response = await responsePromise;
+      await expect(response.json()).resolves.toEqual({
+        jsonrpc: "2.0",
+        id: "rpc-1",
+        result: { ok: true },
+      });
+      expect(upstreamRequests).toEqual([
+        { authorization: "Bearer secret", body: rpcBody },
+      ]);
+      expect(approvalSpy).toHaveBeenNthCalledWith(
+        1,
+        "inst-1",
+        "query_granola_meetings",
+        "approved",
+      );
+      expect(approvalSpy).toHaveBeenNthCalledWith(
+        2,
+        "inst-1",
+        "query_granola_meetings",
+        "needs_approval",
+      );
+      expect(
+        testServer.config.mcpToolApprovals
+          ?.mcp__granola__query_granola_meetings,
+      ).toBe("needs_approval");
+    });
   });
 
   describe("turn completion", () => {
@@ -1282,6 +1434,12 @@ describe("AgentServer HTTP Mode", () => {
       expect(
         (s as unknown as TestableServer).buildCodexInstructions(sessionPrompt),
       ).toContain("Cloud Task Execution");
+      expect(
+        (s as unknown as TestableServer).buildCodexInstructions(sessionPrompt),
+      ).toContain("MCP Tool Approvals");
+      expect(
+        (s as unknown as TestableServer).buildCodexInstructions(sessionPrompt),
+      ).not.toContain("query_granola_meetings");
     });
   });
 

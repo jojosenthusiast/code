@@ -153,6 +153,61 @@ describe("AgentAuthAdapter", () => {
     );
   });
 
+  it("registers installed MCP servers with a session-scoped approval handler", async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          results: [
+            {
+              id: "inst-2",
+              url: "https://remote-mcp.example.com",
+              proxy_url: "https://proxy.posthog.com/inst-2/",
+              name: "secure-server",
+              display_name: "Secure Server",
+              auth_type: "oauth",
+              is_enabled: true,
+              pending_oauth: false,
+              needs_reauth: false,
+            },
+          ],
+        }),
+    });
+    const approveToolCall = vi.fn().mockResolvedValue({ action: "allow" });
+
+    await adapter.buildMcpServers(baseCredentials, {
+      proxyTargetPrefix: "run-1",
+      approveToolCall,
+    });
+
+    expect(deps.mcpProxy.register).toHaveBeenCalledWith(
+      "run-1-installation-inst-2",
+      "https://proxy.posthog.com/inst-2/",
+      {
+        toolCallApprovalHandler: expect.any(Function),
+      },
+    );
+
+    const registerCall = deps.mcpProxy.register.mock.calls.find(
+      ([id]) => id === "run-1-installation-inst-2",
+    );
+    const handler = registerCall?.[2]?.toolCallApprovalHandler;
+    expect(handler).toBeDefined();
+
+    await handler?.({
+      targetId: "run-1-installation-inst-2",
+      toolName: "search",
+      requestId: "rpc-1",
+    });
+
+    expect(approveToolCall).toHaveBeenCalledWith({
+      targetId: "run-1-installation-inst-2",
+      installationId: "inst-2",
+      toolName: "search",
+      requestId: "rpc-1",
+    });
+  });
+
   it("fetches tool approval states for installations", async () => {
     mockFetch
       .mockResolvedValueOnce({

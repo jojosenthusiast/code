@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs, { mkdirSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -15,9 +16,13 @@ import {
 import {
   isMcpToolReadOnly,
   isNotification,
+  POSTHOG_METHODS,
   POSTHOG_NOTIFICATIONS,
 } from "@posthog/agent";
-import type { McpToolApprovals } from "@posthog/agent/adapters/claude/mcp/tool-metadata";
+import type {
+  McpToolApprovalState,
+  McpToolApprovals,
+} from "@posthog/agent/adapters/claude/mcp/tool-metadata";
 import { hydrateSessionJsonl } from "@posthog/agent/adapters/claude/session/jsonl-hydration";
 import { getReasoningEffortOptions } from "@posthog/agent/adapters/reasoning-effort";
 import { Agent } from "@posthog/agent/agent";
@@ -69,6 +74,7 @@ import type { IWorkspaceRepository } from "../../db/repositories/workspace-repos
 import type { FoldersService } from "../folders/folders";
 import { FOLDERS_SERVICE } from "../folders/identifiers";
 import type { RegisteredFolder } from "../folders/schemas";
+import type { McpProxyToolCallApprovalDecision } from "../mcp-proxy/ports";
 import { POSTHOG_PLUGIN_SERVICE } from "../posthog-plugin/identifiers";
 import type { PosthogPluginService } from "../posthog-plugin/posthog-plugin";
 import { PROCESS_TRACKING_SERVICE } from "../process-tracking/identifiers";
@@ -298,6 +304,8 @@ interface ManagedSession {
   configOptions?: SessionConfigOption[];
   /** Tracks in-flight MCP tool calls (toolCallId → toolKey) for cancellation */
   inFlightMcpToolCalls: Map<string, string>;
+  /** One-time backend approvals to restore after their tool call finishes */
+  temporaryMcpToolApprovals: Map<string, TemporaryMcpToolApproval>;
   /** MCP tool approval states fetched at session start */
   mcpToolApprovals: McpToolApprovals;
   /** Maps tool keys to their installation for backend approval updates */
@@ -306,6 +314,18 @@ interface ManagedSession {
   prAttributed: boolean;
   evaluatedPrUrls: Set<string>;
 }
+
+interface TemporaryMcpToolApproval {
+  toolKey: string;
+  installationId: string;
+  toolName: string;
+  restoreApprovalState: McpToolApprovalState;
+}
+
+type McpToolApprovalApplication = "none" | "persisted" | "temporary" | "failed";
+
+const MCP_TOOL_NEEDS_APPROVAL_CODE = -32001;
+const MCP_TOOL_DISABLED_CODE = -32002;
 
 /** Get the agent session ID from a managed session, throwing if not set. */
 function getAgentSessionId(session: ManagedSession): string {
@@ -327,6 +347,25 @@ export function buildAutoApproveOutcome(
     return { outcome: "cancelled" };
   }
   return { outcome: "selected", optionId };
+}
+
+function getSelectedPermissionOption(
+  options: RequestPermissionRequest["options"],
+  response: RequestPermissionResponse,
+): RequestPermissionRequest["options"][number] | undefined {
+  if (response.outcome?.outcome !== "selected") return undefined;
+  const { optionId } = response.outcome;
+  return options.find((option) => option.optionId === optionId);
+}
+
+function isSelectedPermissionOption(
+  response: RequestPermissionResponse,
+  optionId: string,
+): boolean {
+  return (
+    response.outcome?.outcome === "selected" &&
+    response.outcome.optionId === optionId
+  );
 }
 
 interface PendingPermission {
@@ -452,6 +491,297 @@ export class AgentService extends TypedEventEmitter<AgentServiceEvents> {
 
     this.pendingPermissions.delete(key);
     this.recordActivity(taskRunId);
+  }
+
+  public async updateMcpToolApprovalForActiveSessions(input: {
+    installationId: string;
+    toolName: string;
+    approvalState: McpToolApprovalState;
+  }): Promise<void> {
+    const refreshes: Promise<void>[] = [];
+
+    for (const session of this.sessions.values()) {
+      const patch: McpToolApprovals = {};
+      for (const [toolKey, ref] of Object.entries(session.toolInstallations)) {
+        if (
+          ref.installationId === input.installationId &&
+          ref.toolName === input.toolName
+        ) {
+          patch[toolKey] = input.approvalState;
+        }
+      }
+
+      if (Object.keys(patch).length === 0) continue;
+
+      session.mcpToolApprovals = {
+        ...session.mcpToolApprovals,
+        ...patch,
+      };
+
+      refreshes.push(
+        session.clientSideConnection
+          .extMethod(POSTHOG_METHODS.REFRESH_SESSION, {
+            mcpToolApprovals: patch,
+          })
+          .then(() => undefined)
+          .catch(() => undefined),
+      );
+    }
+
+    await Promise.all(refreshes);
+  }
+
+  private async applyMcpToolApprovalResponse(
+    session: ManagedSession | undefined,
+    toolCallId: string,
+    toolKey: string,
+    options: RequestPermissionRequest["options"],
+    response: RequestPermissionResponse,
+  ): Promise<McpToolApprovalApplication> {
+    if (
+      !session ||
+      !toolCallId ||
+      session.mcpToolApprovals?.[toolKey] !== "needs_approval"
+    ) {
+      return "none";
+    }
+
+    const selectedOption = getSelectedPermissionOption(options, response);
+    const selectedOptionId =
+      response.outcome?.outcome === "selected"
+        ? response.outcome.optionId
+        : undefined;
+    const shouldPersistApproval =
+      selectedOption?.kind === "allow_always" ||
+      selectedOptionId === "allow_always";
+    const shouldAllowOnce =
+      selectedOption?.kind === "allow_once" || selectedOptionId === "allow";
+
+    if (!shouldPersistApproval && !shouldAllowOnce) return "none";
+
+    const installation = session.toolInstallations[toolKey];
+    if (!installation) {
+      return "failed";
+    }
+
+    try {
+      await this.agentAuthAdapter.updateMcpToolApproval(
+        session.config.credentials,
+        installation.installationId,
+        installation.toolName,
+        "approved",
+      );
+    } catch {
+      return "failed";
+    }
+
+    if (shouldPersistApproval) {
+      session.mcpToolApprovals[toolKey] = "approved";
+      session.temporaryMcpToolApprovals.delete(toolCallId);
+      return "persisted";
+    }
+
+    session.temporaryMcpToolApprovals.set(toolCallId, {
+      toolKey,
+      installationId: installation.installationId,
+      toolName: installation.toolName,
+      restoreApprovalState: "needs_approval",
+    });
+    return "temporary";
+  }
+
+  private hasOtherTemporaryMcpApproval(
+    session: ManagedSession,
+    toolCallId: string,
+    approval: TemporaryMcpToolApproval,
+  ): boolean {
+    for (const [
+      otherToolCallId,
+      otherApproval,
+    ] of session.temporaryMcpToolApprovals) {
+      if (otherToolCallId === toolCallId) continue;
+      if (
+        otherApproval.installationId === approval.installationId &&
+        otherApproval.toolName === approval.toolName
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async restoreTemporaryMcpToolApproval(
+    session: ManagedSession,
+    toolCallId: string,
+    _reason: string,
+  ): Promise<void> {
+    const approval = session.temporaryMcpToolApprovals.get(toolCallId);
+    if (!approval) return;
+
+    session.temporaryMcpToolApprovals.delete(toolCallId);
+
+    if (this.hasOtherTemporaryMcpApproval(session, toolCallId, approval)) {
+      return;
+    }
+
+    if (
+      session.mcpToolApprovals?.[approval.toolKey] !==
+      approval.restoreApprovalState
+    ) {
+      return;
+    }
+
+    try {
+      await this.agentAuthAdapter.updateMcpToolApproval(
+        session.config.credentials,
+        approval.installationId,
+        approval.toolName,
+        approval.restoreApprovalState,
+      );
+    } catch {}
+  }
+
+  private async restoreTemporaryMcpToolApprovals(
+    session: ManagedSession,
+    reason: string,
+  ): Promise<void> {
+    const toolCallIds = Array.from(session.temporaryMcpToolApprovals.keys());
+    for (const toolCallId of toolCallIds) {
+      await this.restoreTemporaryMcpToolApproval(session, toolCallId, reason);
+    }
+  }
+
+  private async approveProxyMcpToolCall(
+    taskRunId: string,
+    input: {
+      installationId: string;
+      toolName: string;
+      requestId?: unknown;
+    },
+  ): Promise<McpProxyToolCallApprovalDecision> {
+    const session = this.sessions.get(taskRunId);
+    if (!session) {
+      return {
+        action: "deny",
+        code: MCP_TOOL_NEEDS_APPROVAL_CODE,
+        message: "MCP tool call cannot proceed because the session is gone.",
+      };
+    }
+
+    const toolKey = Object.entries(session.toolInstallations).find(
+      ([, ref]) =>
+        ref.installationId === input.installationId &&
+        ref.toolName === input.toolName,
+    )?.[0];
+
+    if (!toolKey) {
+      return { action: "allow" };
+    }
+
+    const approvalState = session.mcpToolApprovals?.[toolKey];
+    if (approvalState === "approved") {
+      return { action: "allow" };
+    }
+    if (approvalState === "do_not_use") {
+      return {
+        action: "deny",
+        code: MCP_TOOL_DISABLED_CODE,
+        message: `Tool '${input.toolName}' has been disabled by the user`,
+      };
+    }
+    if (approvalState !== "needs_approval") {
+      return { action: "allow" };
+    }
+
+    const toolCallId = `mcp-proxy-${String(input.requestId ?? "call")}-${randomUUID()}`;
+    const options: RequestPermissionRequest["options"] = [
+      { kind: "allow_once", optionId: "allow", name: "Allow" },
+      {
+        kind: "allow_always",
+        optionId: "allow_always",
+        name: "Always allow",
+      },
+      { kind: "reject_once", optionId: "reject", name: "Reject" },
+    ];
+
+    this.sleepService.release(taskRunId);
+    try {
+      const response = await new Promise<RequestPermissionResponse>(
+        (resolve, reject) => {
+          const key = `${taskRunId}:${toolCallId}`;
+          this.pendingPermissions.set(key, {
+            resolve,
+            reject,
+            taskRunId,
+            toolCallId,
+          });
+
+          this.emit(AgentServiceEvent.PermissionRequest, {
+            taskRunId,
+            options,
+            toolCall: {
+              toolCallId,
+              title: input.toolName,
+              kind: "other",
+              rawInput: { toolName: toolKey, name: input.toolName },
+            },
+          });
+        },
+      );
+
+      const selectedOption = getSelectedPermissionOption(options, response);
+      const shouldAllow =
+        selectedOption?.kind === "allow_once" ||
+        selectedOption?.kind === "allow_always" ||
+        isSelectedPermissionOption(response, "allow") ||
+        isSelectedPermissionOption(response, "allow_always");
+
+      if (!shouldAllow) {
+        const feedback = (response._meta as Record<string, unknown> | undefined)
+          ?.customInput;
+        return {
+          action: "deny",
+          code: MCP_TOOL_NEEDS_APPROVAL_CODE,
+          message:
+            typeof feedback === "string" && feedback.trim()
+              ? `User refused permission to run tool with feedback: ${feedback.trim()}`
+              : "User refused permission to run tool",
+        };
+      }
+
+      const application = await this.applyMcpToolApprovalResponse(
+        session,
+        toolCallId,
+        toolKey,
+        options,
+        response,
+      );
+
+      if (application === "failed") {
+        return {
+          action: "deny",
+          code: MCP_TOOL_NEEDS_APPROVAL_CODE,
+          message:
+            "MCP tool approval could not be applied before calling the tool.",
+        };
+      }
+
+      return {
+        action: "allow",
+        ...(application === "temporary" && {
+          afterForward: () =>
+            this.restoreTemporaryMcpToolApproval(
+              session,
+              toolCallId,
+              "mcp_proxy_forward_complete",
+            ),
+        }),
+      };
+    } finally {
+      if (this.sessions.has(taskRunId)) {
+        this.sleepService.acquire(taskRunId);
+      }
+    }
   }
 
   /**
@@ -852,7 +1182,11 @@ If a repository IS genuinely required, attach one in this priority order:
         servers: mcpServers,
         toolApprovals,
         toolInstallations,
-      } = await this.agentAuthAdapter.buildMcpServers(credentials);
+      } = await this.agentAuthAdapter.buildMcpServers(credentials, {
+        proxyTargetPrefix: taskRunId,
+        approveToolCall: (input) =>
+          this.approveProxyMcpToolCall(taskRunId, input),
+      });
 
       // Store server configs for lazy MCP connections — actual connections
       // are created on-demand when UI resources are first requested.
@@ -1053,6 +1387,7 @@ If a repository IS genuinely required, attach one in this priority order:
         promptPending: false,
         configOptions,
         inFlightMcpToolCalls: new Map(),
+        temporaryMcpToolApprovals: new Map(),
         mcpToolApprovals: toolApprovals,
         toolInstallations,
         prAttributed: false,
@@ -1556,6 +1891,7 @@ For git operations while detached:
         });
       }
       this.cancelInFlightMcpToolCalls(session);
+      await this.restoreTemporaryMcpToolApprovals(session, "session_cleanup");
       this.sleepService.release(taskRunId);
       try {
         await session.agent.cleanup();
@@ -1681,36 +2017,14 @@ For git operations while detached:
               },
             );
 
-            const approved =
-              response.outcome?.outcome === "selected" &&
-              (response.outcome.optionId === "allow" ||
-                response.outcome.optionId === "allow_always");
-            if (approved && toolName) {
-              const session = service.sessions.get(taskRunId);
-              if (
-                session?.mcpToolApprovals?.[toolName] === "needs_approval" &&
-                session.toolInstallations[toolName]
-              ) {
-                const { installationId, toolName: rawToolName } =
-                  session.toolInstallations[toolName];
-                try {
-                  await service.agentAuthAdapter.updateMcpToolApproval(
-                    session.config.credentials,
-                    installationId,
-                    rawToolName,
-                    "approved",
-                  );
-                  session.mcpToolApprovals[toolName] = "approved";
-                } catch (err) {
-                  service.log.warn(
-                    "Failed to update tool approval on backend",
-                    {
-                      toolName,
-                      error: err instanceof Error ? err.message : String(err),
-                    },
-                  );
-                }
-              }
+            if (toolName) {
+              await service.applyMcpToolApprovalResponse(
+                service.sessions.get(taskRunId),
+                toolCallId,
+                toolName,
+                params.options,
+                response,
+              );
             }
 
             return response;
@@ -1793,6 +2107,13 @@ For git operations while detached:
           update.status === "failed"
         ) {
           session?.inFlightMcpToolCalls.delete(update.toolCallId);
+          if (session) {
+            await service.restoreTemporaryMcpToolApproval(
+              session,
+              update.toolCallId,
+              update.status,
+            );
+          }
           service.mcpAppsService.notifyToolResult(
             toolName,
             update.toolCallId,

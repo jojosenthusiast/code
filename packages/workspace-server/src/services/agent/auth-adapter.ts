@@ -10,6 +10,10 @@ import type { AuthProxyService } from "../auth-proxy/auth-proxy";
 import { AUTH_PROXY_SERVICE } from "../auth-proxy/identifiers";
 import { MCP_PROXY_SERVICE } from "../mcp-proxy/identifiers";
 import type { McpProxyService } from "../mcp-proxy/mcp-proxy";
+import type {
+  McpProxyToolCallApprovalDecision,
+  McpProxyToolCallApprovalInput,
+} from "../mcp-proxy/ports";
 import { AGENT_AUTH, AGENT_LOGGER } from "./identifiers";
 import type { AgentAuth, AgentLogger, AgentScopedLogger } from "./ports";
 import type { Credentials } from "./schemas";
@@ -53,6 +57,13 @@ interface ConfigureProcessEnvInput {
   claudeCliPath: string;
 }
 
+export interface BuildMcpServersOptions {
+  proxyTargetPrefix?: string;
+  approveToolCall?: (
+    input: McpProxyToolCallApprovalInput & { installationId: string },
+  ) => Promise<McpProxyToolCallApprovalDecision>;
+}
+
 @injectable()
 export class AgentAuthAdapter {
   private readonly log: AgentScopedLogger;
@@ -79,7 +90,10 @@ export class AgentAuthAdapter {
     };
   }
 
-  async buildMcpServers(credentials: Credentials): Promise<{
+  async buildMcpServers(
+    credentials: Credentials,
+    options: BuildMcpServersOptions = {},
+  ): Promise<{
     servers: AcpMcpServer[];
     toolApprovals: McpToolApprovals;
     toolInstallations: McpToolInstallations;
@@ -116,10 +130,21 @@ export class AgentAuthAdapter {
       const name =
         installation.name || installation.display_name || installation.url;
 
-      const proxiedUrl = this.mcpProxy.register(
-        `installation-${installation.id}`,
-        installation.proxy_url,
-      );
+      const targetId = options.proxyTargetPrefix
+        ? `${options.proxyTargetPrefix}-installation-${installation.id}`
+        : `installation-${installation.id}`;
+      const proxiedUrl = options.approveToolCall
+        ? this.mcpProxy.register(targetId, installation.proxy_url, {
+            toolCallApprovalHandler: (input) =>
+              options.approveToolCall?.({
+                ...input,
+                installationId: installation.id,
+              }) ??
+              Promise.resolve({
+                action: "allow" as const,
+              }),
+          })
+        : this.mcpProxy.register(targetId, installation.proxy_url);
       servers.push({
         name,
         type: "http",

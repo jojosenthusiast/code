@@ -7,7 +7,29 @@ import {
 import { inject, injectable, preDestroy } from "inversify";
 import { streamBodyToResponse } from "../proxy-stream/proxy-stream";
 import { MCP_PROXY_AUTH } from "./identifiers";
-import type { McpProxyAuth } from "./ports";
+import type {
+  McpProxyAuth,
+  McpProxyRegisterOptions,
+  McpProxyToolCallApprovalHandler,
+} from "./ports";
+
+const BATCH_REJECTED_CODE = -32000;
+
+interface McpProxyTarget {
+  url: string;
+  toolCallApprovalHandler?: McpProxyToolCallApprovalHandler;
+}
+
+interface JsonRpcToolCall {
+  requestId?: unknown;
+  toolName: string;
+}
+
+interface BlockedJsonRpcToolCall {
+  code: number;
+  message: string;
+  requestId?: unknown;
+}
 
 function truncateRequestBody(body: RequestInit["body"]): string | undefined {
   if (body == null) return undefined;
@@ -35,7 +57,7 @@ export class McpProxyService {
   private server: http.Server | null = null;
   private port: number | null = null;
   private startPromise: Promise<void> | null = null;
-  private targets = new Map<string, string>();
+  private targets = new Map<string, McpProxyTarget>();
 
   private readonly log: ScopedLogger;
 
@@ -88,11 +110,18 @@ export class McpProxyService {
    * should be passed to the MCP transport. Subsequent registrations with the
    * same ID overwrite the target.
    */
-  register(id: string, targetUrl: string): string {
+  register(
+    id: string,
+    targetUrl: string,
+    options: McpProxyRegisterOptions = {},
+  ): string {
     if (!this.port) {
       throw new Error("MCP proxy not started");
     }
-    this.targets.set(id, targetUrl);
+    this.targets.set(id, {
+      url: targetUrl,
+      toolCallApprovalHandler: options.toolCallApprovalHandler,
+    });
     return `http://127.0.0.1:${this.port}/${encodeURIComponent(id)}`;
   }
 
@@ -130,7 +159,7 @@ export class McpProxyService {
     }
 
     const suffix = rest.join("/");
-    const targetBase = target.replace(/\/+$/, "");
+    const targetBase = target.url.replace(/\/+$/, "");
     const targetUrl =
       (suffix ? `${targetBase}/${suffix}` : targetBase) + incoming.search;
 
@@ -173,26 +202,29 @@ export class McpProxyService {
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {
         fetchOptions.body = Buffer.concat(chunks);
-        this.forwardRequest(id, targetUrl, fetchOptions, res);
+        this.forwardRequest(id, targetUrl, target, fetchOptions, res);
       });
     } else {
-      this.forwardRequest(id, targetUrl, fetchOptions, res);
+      this.forwardRequest(id, targetUrl, target, fetchOptions, res);
     }
   }
 
   private async forwardRequest(
     id: string,
     url: string,
+    target: McpProxyTarget,
     options: RequestInit,
     res: http.ServerResponse,
   ): Promise<void> {
-    this.log.debug("MCP proxy forwarding request", {
-      id,
-      url,
-      method: options.method,
-      requestBody: truncateRequestBody(options.body),
-    });
+    const afterForward: Array<() => Promise<void>> = [];
     try {
+      const approval = await this.approveToolCalls(id, target, options);
+      if (approval.blocked) {
+        this.writeJsonRpcErrorResponse(approval.blocked, res);
+        return;
+      }
+      afterForward.push(...approval.afterForward);
+
       let response = await this.auth.authenticatedFetch(url, options);
 
       // MCP servers return HTTP 200 with auth failures encoded in the JSON-RPC
@@ -267,7 +299,111 @@ export class McpProxyService {
         res.writeHead(502);
       }
       res.end("Proxy error");
+    } finally {
+      await Promise.allSettled(afterForward.map((cleanup) => cleanup()));
     }
+  }
+
+  private async approveToolCalls(
+    targetId: string,
+    target: McpProxyTarget,
+    options: RequestInit,
+  ): Promise<{
+    blocked?: BlockedJsonRpcToolCall;
+    afterForward: Array<() => Promise<void>>;
+  }> {
+    if (options.method !== "POST" || options.body == null) {
+      return { afterForward: [] };
+    }
+
+    const bodyText = this.requestBodyToString(options.body);
+    if (!bodyText) return { afterForward: [] };
+
+    const toolCalls = this.parseToolCalls(bodyText);
+    if (toolCalls.length === 0) return { afterForward: [] };
+
+    if (!target.toolCallApprovalHandler) {
+      return { afterForward: [] };
+    }
+
+    const afterForward: Array<() => Promise<void>> = [];
+    for (const toolCall of toolCalls) {
+      const decision = await target.toolCallApprovalHandler({
+        targetId,
+        toolName: toolCall.toolName,
+        requestId: toolCall.requestId,
+      });
+      if (decision.action === "deny") {
+        return {
+          blocked:
+            toolCalls.length > 1
+              ? {
+                  code: BATCH_REJECTED_CODE,
+                  message:
+                    "Batch rejected: it contains a tool call that requires approval or is disabled; send tool calls individually.",
+                }
+              : {
+                  code: decision.code,
+                  message: decision.message,
+                  requestId: toolCall.requestId,
+                },
+          afterForward: [],
+        };
+      }
+      if (decision.afterForward) {
+        afterForward.push(decision.afterForward);
+      }
+    }
+
+    return { afterForward };
+  }
+
+  private requestBodyToString(body: RequestInit["body"]): string | null {
+    if (typeof body === "string") return body;
+    if (body instanceof Buffer) return body.toString("utf8");
+    if (body instanceof Uint8Array) return Buffer.from(body).toString("utf8");
+    return null;
+  }
+
+  private parseToolCalls(bodyText: string): JsonRpcToolCall[] {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      return [];
+    }
+
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const toolCalls: JsonRpcToolCall[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (record.method !== "tools/call") continue;
+      const params = record.params;
+      if (!params || typeof params !== "object" || Array.isArray(params)) {
+        continue;
+      }
+      const toolName = (params as Record<string, unknown>).name;
+      if (typeof toolName !== "string" || !toolName) continue;
+      toolCalls.push({ requestId: record.id, toolName });
+    }
+    return toolCalls;
+  }
+
+  private writeJsonRpcErrorResponse(
+    error: BlockedJsonRpcToolCall,
+    res: http.ServerResponse,
+  ): void {
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: error.requestId ?? null,
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(body);
   }
 
   private isAuthErrorBody(bodyText: string, status: number): boolean {
