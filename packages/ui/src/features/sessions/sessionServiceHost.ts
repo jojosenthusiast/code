@@ -38,6 +38,7 @@ import { WORKSPACE_QUERY_KEY } from "@posthog/ui/features/workspace/identifiers"
 import { toast } from "@posthog/ui/primitives/toast";
 import {
   buildPermissionToolMetadata,
+  posthogFeatureFlags,
   track,
 } from "@posthog/ui/shell/posthogAnalyticsImpl";
 import { logger } from "../../shell/logger";
@@ -78,6 +79,7 @@ function buildSessionServiceDeps(): SessionServiceDeps {
       );
     },
     buildPermissionToolMetadata,
+    featureFlags: posthogFeatureFlags,
     notifyPermissionRequest: (taskTitle, taskId) =>
       resolveService(NotificationBus).notifyPermissionRequest(
         taskTitle,
